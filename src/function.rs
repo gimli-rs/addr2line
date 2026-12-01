@@ -276,22 +276,20 @@ impl<R: gimli::Reader> Function<R> {
         })
     }
 
-    /// Parses the children of a `DW_TAG_subprogram`, including arbitrarily
-    /// deep inlined-subroutine nesting. `open_frames` holds the depths of the
-    /// inline frames being parsed, so nesting uses heap instead of the stack.
     fn parse_children(state: &mut InlinedState<R>, depth: isize) -> Result<(), Error> {
-        let mut open_frames = Vec::new();
+        // Iterate using heap; recursion might overflow stack.
+        let mut inlined_depths = Vec::new();
         loop {
             let dw_die_offset = state.entries.next_offset();
             let next_depth = state.entries.next_depth();
             if next_depth <= depth {
                 return Ok(());
             }
-            while open_frames
+            while inlined_depths
                 .last()
-                .is_some_and(|&frame_depth| next_depth <= frame_depth)
+                .is_some_and(|&inlined_depth| next_depth <= inlined_depth)
             {
-                open_frames.pop();
+                inlined_depths.pop();
             }
             let Some(abbrev) = state.entries.read_abbreviation()? else {
                 continue;
@@ -301,8 +299,8 @@ impl<R: gimli::Reader> Function<R> {
                     Function::skip(&mut state.entries, abbrev, next_depth)?;
                 }
                 gimli::DW_TAG_inlined_subroutine => {
-                    InlinedFunction::parse(state, dw_die_offset, abbrev, open_frames.len())?;
-                    open_frames.push(next_depth);
+                    InlinedFunction::parse(state, dw_die_offset, abbrev, inlined_depths.len())?;
+                    inlined_depths.push(next_depth);
                 }
                 _ => state.entries.skip_attributes(abbrev.attributes())?,
             }
