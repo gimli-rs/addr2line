@@ -425,18 +425,24 @@ impl<R: gimli::Reader> ResUnits<R> {
         probe_low: u64,
         probe_high: u64,
     ) -> impl Iterator<Item = (&ResUnit<R>, &gimli::Range)> {
-        // Find the position of the next range after a range which
-        // ends at `probe_low` or lower.
-        let pos = match self
-            .ranges
-            .binary_search_by_key(&probe_low, |i| i.range.end)
-        {
-            Ok(i) => i + 1, // Range `i` ends at exactly `probe_low`.
-            Err(i) => i,    // Range `i - 1` ends at a lower address.
+        // An empty or inverted probe range contains no addresses.
+        let ranges = if probe_low >= probe_high {
+            &[][..]
+        } else {
+            // Find the position of the next range after a range which
+            // ends at `probe_low` or lower.
+            let pos = match self
+                .ranges
+                .binary_search_by_key(&probe_low, |i| i.range.end)
+            {
+                Ok(i) => i + 1, // Range `i` ends at exactly `probe_low`.
+                Err(i) => i,    // Range `i - 1` ends at a lower address.
+            };
+            &self.ranges[pos..]
         };
 
         // Iterate from that position to find matching CUs.
-        self.ranges[pos..]
+        ranges
             .iter()
             .take_while(move |i| {
                 // We know that this CU's end is at least `probe_low` because

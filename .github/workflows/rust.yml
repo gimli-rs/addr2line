@@ -45,12 +45,12 @@ jobs:
         cargo test --verbose --release --features all
     - name: Test unpacked debuginfo
       if: matrix.os == 'ubuntu-latest' || matrix.os == 'macOS-latest'
-      run: cargo clean && cargo test correctness --features loader
+      run: cargo clean && cargo test --test correctness --features loader
       env:
         RUSTFLAGS: "-C split-debuginfo=unpacked"
     - name: Test packed debuginfo
       if: matrix.os == 'ubuntu-latest' || matrix.os == 'macOS-latest'
-      run: cargo clean && cargo test correctness --features loader
+      run: cargo clean && cargo test --test correctness --features loader
       env:
         RUSTFLAGS: "-C split-debuginfo=packed"
 

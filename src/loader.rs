@@ -316,7 +316,7 @@ impl<'a> LoaderInternal<'a> {
     ) -> Result<LocationRangeIter<'_, LoaderReader<'a>>> {
         let (ctx, probe) = self.ctx(probe_low, arena);
         // TODO: handle ranges that cover multiple objects
-        let probe_high = probe + (probe_high - probe_low);
+        let probe_high = probe.saturating_add(probe_high.saturating_sub(probe_low));
         Ok(ctx.find_location_range(probe, probe_high)?)
     }
 
