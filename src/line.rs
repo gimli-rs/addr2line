@@ -30,7 +30,7 @@ impl LazyLines {
 struct LineSequence {
     start: u64,
     end: u64,
-    rows: Box<[LineRow]>,
+    rows: LineRows,
 }
 
 impl LineSequence {
@@ -39,11 +39,57 @@ impl LineSequence {
     }
 }
 
+enum LineRows {
+    Small(Box<[SmallLineRow]>),
+    Large(Box<[LineRow]>),
+}
+
+impl LineRows {
+    fn new(rows: Vec<LineRow>) -> Self {
+        let mut small_rows = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let Some(small_row) = SmallLineRow::new(row) else {
+                return LineRows::Large(rows.into_boxed_slice());
+            };
+            small_rows.push(small_row);
+        }
+        LineRows::Small(small_rows.into_boxed_slice())
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LineRow {
     offset: u32,
     file_index: u32,
     line: u32,
     column: u32,
+}
+
+struct SmallLineRow {
+    offset: u16,
+    file_index: u16,
+    line: u16,
+    column: u16,
+}
+
+impl SmallLineRow {
+    fn new(row: &LineRow) -> Option<Self> {
+        Some(SmallLineRow {
+            offset: u16::try_from(row.offset).ok()?,
+            file_index: u16::try_from(row.file_index).ok()?,
+            line: u16::try_from(row.line).ok()?,
+            column: u16::try_from(row.column).ok()?,
+        })
+    }
+
+    fn get(&self) -> LineRow {
+        LineRow {
+            offset: self.offset.into(),
+            file_index: self.file_index.into(),
+            line: self.line.into(),
+            column: self.column.into(),
+        }
+    }
 }
 
 pub(crate) struct Lines {
@@ -69,7 +115,7 @@ impl Lines {
                         sequences.push(LineSequence {
                             start: sequence_start,
                             end: address,
-                            rows: rows.into_boxed_slice(),
+                            rows: LineRows::new(rows),
                         });
                     }
                 }
@@ -91,7 +137,7 @@ impl Lines {
                     sequences.push(LineSequence {
                         start: sequence_start,
                         end: address,
-                        rows: rows.into_boxed_slice(),
+                        rows: LineRows::new(rows),
                     });
                     sequence_start = address;
                     0
@@ -182,7 +228,7 @@ impl Lines {
             Err(0) => return Ok(None),
             Err(x) => x - 1,
         };
-        Ok(Some(self.row_location(&sequence.rows[idx])))
+        Ok(self.row(sequence, idx).map(|row| self.row_location(&row)))
     }
 
     pub(crate) fn find_location_range(
@@ -226,9 +272,22 @@ impl Lines {
     }
 
     fn find_row(&self, sequence: &LineSequence, probe: u64) -> Result<usize, usize> {
-        sequence
-            .rows
-            .binary_search_by(|row| sequence.row_address(row).cmp(&probe))
+        let offset = probe.saturating_sub(sequence.start);
+        match &sequence.rows {
+            LineRows::Small(rows) => {
+                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
+            }
+            LineRows::Large(rows) => {
+                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
+            }
+        }
+    }
+
+    fn row(&self, sequence: &LineSequence, index: usize) -> Option<LineRow> {
+        match &sequence.rows {
+            LineRows::Small(rows) => rows.get(index).map(SmallLineRow::get),
+            LineRows::Large(rows) => rows.get(index).copied(),
+        }
     }
 }
 
@@ -248,20 +307,20 @@ impl<'ctx> Iterator for LineLocationRangeIter<'ctx> {
                 break;
             }
 
-            match seq.rows.get(self.row_idx) {
+            match self.lines.row(seq, self.row_idx) {
                 Some(row) => {
-                    let address = seq.row_address(row);
+                    let address = seq.row_address(&row);
                     if address >= self.probe_high {
                         break;
                     }
 
-                    let nextaddr = seq
-                        .rows
-                        .get(self.row_idx + 1)
-                        .map(|row| seq.row_address(row))
+                    let nextaddr = self
+                        .lines
+                        .row(seq, self.row_idx + 1)
+                        .map(|row| seq.row_address(&row))
                         .unwrap_or(seq.end);
 
-                    let item = (address, nextaddr - address, self.lines.row_location(row));
+                    let item = (address, nextaddr - address, self.lines.row_location(&row));
                     self.row_idx += 1;
 
                     return Some(item);
