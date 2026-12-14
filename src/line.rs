@@ -3,7 +3,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::convert::TryFrom;
-use core::mem;
 use core::num::NonZeroU64;
 
 use crate::{Error, LazyResult, Location};
@@ -45,11 +44,11 @@ enum LineRows {
 }
 
 impl LineRows {
-    fn new(rows: Vec<LineRow>) -> Self {
+    fn new(rows: &[LineRow]) -> Self {
         let mut small_rows = Vec::with_capacity(rows.len());
-        for row in &rows {
+        for row in rows {
             let Some(small_row) = SmallLineRow::new(row) else {
-                return LineRows::Large(rows.into_boxed_slice());
+                return LineRows::Large(rows.into());
             };
             small_rows.push(small_row);
         }
@@ -110,14 +109,14 @@ impl Lines {
             let address = row.address();
             if row.end_sequence() {
                 if !sequence_rows.is_empty() {
-                    let rows = mem::take(&mut sequence_rows);
                     if sequence_start < address {
                         sequences.push(LineSequence {
                             start: sequence_start,
                             end: address,
-                            rows: LineRows::new(rows),
+                            rows: LineRows::new(&sequence_rows),
                         });
                     }
+                    sequence_rows.clear();
                 }
                 continue;
             }
@@ -133,12 +132,12 @@ impl Lines {
                 Ok(offset) => offset,
                 Err(_) => {
                     // Split sequence to fit offset in u32.
-                    let rows = mem::take(&mut sequence_rows);
                     sequences.push(LineSequence {
                         start: sequence_start,
                         end: address,
-                        rows: LineRows::new(rows),
+                        rows: LineRows::new(&sequence_rows),
                     });
+                    sequence_rows.clear();
                     sequence_start = address;
                     0
                 }
