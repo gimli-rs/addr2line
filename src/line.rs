@@ -44,15 +44,12 @@ enum LineRows {
 }
 
 impl LineRows {
-    fn new(rows: &[LineRow]) -> Self {
-        let mut small_rows = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Some(small_row) = SmallLineRow::new(row) else {
-                return LineRows::Large(rows.into());
-            };
-            small_rows.push(small_row);
+    fn new(large: bool, rows: &[LineRow]) -> Self {
+        if large {
+            LineRows::Large(rows.into())
+        } else {
+            LineRows::Small(rows.iter().map(SmallLineRow::new).collect())
         }
-        LineRows::Small(small_rows.into_boxed_slice())
     }
 }
 
@@ -72,13 +69,14 @@ struct SmallLineRow {
 }
 
 impl SmallLineRow {
-    fn new(row: &LineRow) -> Option<Self> {
-        Some(SmallLineRow {
-            offset: u16::try_from(row.offset).ok()?,
-            file_index: u16::try_from(row.file_index).ok()?,
-            line: u16::try_from(row.line).ok()?,
-            column: u16::try_from(row.column).ok()?,
-        })
+    /// Caller must have checked if values fit.
+    fn new(row: &LineRow) -> Self {
+        SmallLineRow {
+            offset: row.offset as u16,
+            file_index: row.file_index as u16,
+            line: row.line as u16,
+            column: row.column as u16,
+        }
     }
 
     fn get(&self) -> LineRow {
@@ -103,6 +101,7 @@ impl Lines {
     ) -> Result<Self, Error> {
         let mut sequences = Vec::new();
         let mut sequence_start = 0;
+        let mut sequence_large = false;
         let mut sequence_rows = Vec::<LineRow>::new();
         let mut rows = ilnp.rows();
         while let Some((_, row)) = rows.next_row()? {
@@ -113,10 +112,11 @@ impl Lines {
                         sequences.push(LineSequence {
                             start: sequence_start,
                             end: address,
-                            rows: LineRows::new(&sequence_rows),
+                            rows: LineRows::new(sequence_large, &sequence_rows),
                         });
                     }
                     sequence_rows.clear();
+                    sequence_large = false;
                 }
                 continue;
             }
@@ -135,9 +135,10 @@ impl Lines {
                     sequences.push(LineSequence {
                         start: sequence_start,
                         end: address,
-                        rows: LineRows::new(&sequence_rows),
+                        rows: LineRows::new(sequence_large, &sequence_rows),
                     });
                     sequence_rows.clear();
+                    sequence_large = false;
                     sequence_start = address;
                     0
                 }
@@ -153,6 +154,10 @@ impl Lines {
                 gimli::ColumnType::LeftEdge => 0,
                 gimli::ColumnType::Column(x) => x.get() as u32,
             };
+            sequence_large |= (offset > u32::from(u16::MAX))
+                | (file_index > u32::from(u16::MAX))
+                | (line > u32::from(u16::MAX))
+                | (column > u32::from(u16::MAX));
 
             if let Some(last_row) = sequence_rows.last_mut() {
                 if last_row.offset == offset {
