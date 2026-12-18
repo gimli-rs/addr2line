@@ -33,6 +33,25 @@ struct LineSequence {
 }
 
 impl LineSequence {
+    fn find_row(&self, probe: u64) -> Result<usize, usize> {
+        let offset = probe.saturating_sub(self.start);
+        match &self.rows {
+            LineRows::Small(rows) => {
+                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
+            }
+            LineRows::Large(rows) => {
+                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
+            }
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<LineRow> {
+        match &self.rows {
+            LineRows::Small(rows) => rows.get(index).map(SmallLineRow::get),
+            LineRows::Large(rows) => rows.get(index).copied(),
+        }
+    }
+
     fn row_address(&self, row: &LineRow) -> u64 {
         self.start + u64::from(row.offset)
     }
@@ -227,12 +246,12 @@ impl Lines {
         };
         let sequence = &self.sequences[seq_idx];
 
-        let idx = match self.find_row(sequence, probe) {
+        let idx = match sequence.find_row(probe) {
             Ok(x) => x,
             Err(0) => return Ok(None),
             Err(x) => x - 1,
         };
-        Ok(self.row(sequence, idx).map(|row| self.row_location(&row)))
+        Ok(sequence.row(idx).map(|row| self.row_location(&row)))
     }
 
     pub(crate) fn find_location_range(
@@ -246,7 +265,7 @@ impl Lines {
         };
 
         let row_idx = if let Some(seq) = self.sequences.get(seq_idx) {
-            match self.find_row(seq, probe_low) {
+            match seq.find_row(probe_low) {
                 Ok(x) => x,
                 Err(0) => 0, // probe below sequence, but range could overlap
                 Err(x) => x - 1,
@@ -274,25 +293,6 @@ impl Lines {
             }
         })
     }
-
-    fn find_row(&self, sequence: &LineSequence, probe: u64) -> Result<usize, usize> {
-        let offset = probe.saturating_sub(sequence.start);
-        match &sequence.rows {
-            LineRows::Small(rows) => {
-                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
-            }
-            LineRows::Large(rows) => {
-                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
-            }
-        }
-    }
-
-    fn row(&self, sequence: &LineSequence, index: usize) -> Option<LineRow> {
-        match &sequence.rows {
-            LineRows::Small(rows) => rows.get(index).map(SmallLineRow::get),
-            LineRows::Large(rows) => rows.get(index).copied(),
-        }
-    }
 }
 
 pub(crate) struct LineLocationRangeIter<'ctx> {
@@ -311,16 +311,15 @@ impl<'ctx> Iterator for LineLocationRangeIter<'ctx> {
                 break;
             }
 
-            match self.lines.row(seq, self.row_idx) {
+            match seq.row(self.row_idx) {
                 Some(row) => {
                     let address = seq.row_address(&row);
                     if address >= self.probe_high {
                         break;
                     }
 
-                    let nextaddr = self
-                        .lines
-                        .row(seq, self.row_idx + 1)
+                    let nextaddr = seq
+                        .row(self.row_idx + 1)
                         .map(|row| seq.row_address(&row))
                         .unwrap_or(seq.end);
 
