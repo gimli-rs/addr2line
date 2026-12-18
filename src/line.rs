@@ -2,7 +2,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::mem;
+use core::convert::TryFrom;
 use core::num::NonZeroU64;
 
 use crate::{Error, LazyResult, Location};
@@ -29,14 +29,83 @@ impl LazyLines {
 struct LineSequence {
     start: u64,
     end: u64,
-    rows: Box<[LineRow]>,
+    rows: LineRows,
 }
 
+impl LineSequence {
+    fn find_row(&self, probe: u64) -> Result<usize, usize> {
+        let offset = probe.saturating_sub(self.start);
+        match &self.rows {
+            LineRows::Small(rows) => {
+                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
+            }
+            LineRows::Large(rows) => {
+                rows.binary_search_by(|row| u64::from(row.offset).cmp(&offset))
+            }
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<LineRow> {
+        match &self.rows {
+            LineRows::Small(rows) => rows.get(index).map(SmallLineRow::get),
+            LineRows::Large(rows) => rows.get(index).copied(),
+        }
+    }
+
+    fn row_address(&self, row: &LineRow) -> u64 {
+        self.start + u64::from(row.offset)
+    }
+}
+
+enum LineRows {
+    Small(Box<[SmallLineRow]>),
+    Large(Box<[LineRow]>),
+}
+
+impl LineRows {
+    fn new(large: bool, rows: &[LineRow]) -> Self {
+        if large {
+            LineRows::Large(rows.into())
+        } else {
+            LineRows::Small(rows.iter().map(SmallLineRow::new).collect())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct LineRow {
-    address: u64,
-    file_index: u64,
+    offset: u32,
+    file_index: u32,
     line: u32,
     column: u32,
+}
+
+struct SmallLineRow {
+    offset: u16,
+    file_index: u16,
+    line: u16,
+    column: u16,
+}
+
+impl SmallLineRow {
+    /// Caller must have checked if values fit.
+    fn new(row: &LineRow) -> Self {
+        SmallLineRow {
+            offset: row.offset as u16,
+            file_index: row.file_index as u16,
+            line: row.line as u16,
+            column: row.column as u16,
+        }
+    }
+
+    fn get(&self) -> LineRow {
+        LineRow {
+            offset: self.offset.into(),
+            file_index: self.file_index.into(),
+            line: self.line.into(),
+            column: self.column.into(),
+        }
+    }
 }
 
 pub(crate) struct Lines {
@@ -50,27 +119,52 @@ impl Lines {
         ilnp: gimli::IncompleteLineProgram<R, R::Offset>,
     ) -> Result<Self, Error> {
         let mut sequences = Vec::new();
+        let mut sequence_start = 0;
+        let mut sequence_large = false;
         let mut sequence_rows = Vec::<LineRow>::new();
         let mut rows = ilnp.rows();
         while let Some((_, row)) = rows.next_row()? {
+            let address = row.address();
             if row.end_sequence() {
-                if let Some(start) = sequence_rows.first().map(|x| x.address) {
-                    let end = row.address();
-                    let mut rows = Vec::new();
-                    mem::swap(&mut rows, &mut sequence_rows);
-                    if start < end {
+                if !sequence_rows.is_empty() {
+                    if sequence_start < address {
                         sequences.push(LineSequence {
-                            start,
-                            end,
-                            rows: rows.into_boxed_slice(),
+                            start: sequence_start,
+                            end: address,
+                            rows: LineRows::new(sequence_large, &sequence_rows),
                         });
                     }
+                    sequence_rows.clear();
+                    sequence_large = false;
                 }
                 continue;
             }
 
-            let address = row.address();
-            let file_index = row.file_index();
+            if sequence_rows.is_empty() {
+                sequence_start = address;
+            }
+            let Some(offset) = address.checked_sub(sequence_start) else {
+                // Addresses within a sequence must not decrease.
+                continue;
+            };
+            let offset = match u32::try_from(offset) {
+                Ok(offset) => offset,
+                Err(_) => {
+                    // Split sequence to fit offset in u32.
+                    sequences.push(LineSequence {
+                        start: sequence_start,
+                        end: address,
+                        rows: LineRows::new(sequence_large, &sequence_rows),
+                    });
+                    sequence_rows.clear();
+                    sequence_large = false;
+                    sequence_start = address;
+                    0
+                }
+            };
+
+            // Convert file index to save memory. u32::MAX maps to None later.
+            let file_index = u32::try_from(row.file_index()).unwrap_or(u32::MAX);
             // Convert line and column to u32 to save a little memory.
             // We'll handle the special case of line 0 later,
             // and return left edge as column 0 in the public API.
@@ -79,9 +173,13 @@ impl Lines {
                 gimli::ColumnType::LeftEdge => 0,
                 gimli::ColumnType::Column(x) => x.get() as u32,
             };
+            sequence_large |= (offset > u32::from(u16::MAX))
+                | (file_index > u32::from(u16::MAX))
+                | (line > u32::from(u16::MAX))
+                | (column > u32::from(u16::MAX));
 
             if let Some(last_row) = sequence_rows.last_mut() {
-                if last_row.address == address {
+                if last_row.offset == offset {
                     last_row.file_index = file_index;
                     last_row.line = line;
                     last_row.column = column;
@@ -90,7 +188,7 @@ impl Lines {
             }
 
             sequence_rows.push(LineRow {
-                address,
+                offset,
                 file_index,
                 line,
                 column,
@@ -142,30 +240,18 @@ impl Lines {
     }
 
     pub(crate) fn find_location(&self, probe: u64) -> Result<Option<Location<'_>>, Error> {
-        let seq_idx = self.sequences.binary_search_by(|sequence| {
-            if probe < sequence.start {
-                Ordering::Greater
-            } else if probe >= sequence.end {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        });
-        let seq_idx = match seq_idx {
+        let seq_idx = match self.find_sequence(probe) {
             Ok(x) => x,
             Err(_) => return Ok(None),
         };
         let sequence = &self.sequences[seq_idx];
 
-        let idx = sequence
-            .rows
-            .binary_search_by(|row| row.address.cmp(&probe));
-        let idx = match idx {
+        let idx = match sequence.find_row(probe) {
             Ok(x) => x,
             Err(0) => return Ok(None),
             Err(x) => x - 1,
         };
-        Ok(Some(self.row_location(&sequence.rows[idx])))
+        Ok(sequence.row(idx).map(|row| self.row_location(&row)))
     }
 
     pub(crate) fn find_location_range(
@@ -173,24 +259,13 @@ impl Lines {
         probe_low: u64,
         probe_high: u64,
     ) -> Result<LineLocationRangeIter<'_>, Error> {
-        // Find index for probe_low.
-        let seq_idx = self.sequences.binary_search_by(|sequence| {
-            if probe_low < sequence.start {
-                Ordering::Greater
-            } else if probe_low >= sequence.end {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        });
-        let seq_idx = match seq_idx {
+        let seq_idx = match self.find_sequence(probe_low) {
             Ok(x) => x,
             Err(x) => x, // probe below sequence, but range could overlap
         };
 
         let row_idx = if let Some(seq) = self.sequences.get(seq_idx) {
-            let idx = seq.rows.binary_search_by(|row| row.address.cmp(&probe_low));
-            match idx {
+            match seq.find_row(probe_low) {
                 Ok(x) => x,
                 Err(0) => 0, // probe below sequence, but range could overlap
                 Err(x) => x - 1,
@@ -204,6 +279,18 @@ impl Lines {
             seq_idx,
             row_idx,
             probe_high,
+        })
+    }
+
+    fn find_sequence(&self, probe: u64) -> Result<usize, usize> {
+        self.sequences.binary_search_by(|sequence| {
+            if probe < sequence.start {
+                Ordering::Greater
+            } else if probe >= sequence.end {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
         })
     }
 }
@@ -224,23 +311,19 @@ impl<'ctx> Iterator for LineLocationRangeIter<'ctx> {
                 break;
             }
 
-            match seq.rows.get(self.row_idx) {
+            match seq.row(self.row_idx) {
                 Some(row) => {
-                    if row.address >= self.probe_high {
+                    let address = seq.row_address(&row);
+                    if address >= self.probe_high {
                         break;
                     }
 
                     let nextaddr = seq
-                        .rows
-                        .get(self.row_idx + 1)
-                        .map(|row| row.address)
+                        .row(self.row_idx + 1)
+                        .map(|row| seq.row_address(&row))
                         .unwrap_or(seq.end);
 
-                    let item = (
-                        row.address,
-                        nextaddr - row.address,
-                        self.lines.row_location(row),
-                    );
+                    let item = (address, nextaddr - address, self.lines.row_location(&row));
                     self.row_idx += 1;
 
                     return Some(item);
