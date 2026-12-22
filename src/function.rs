@@ -101,8 +101,9 @@ impl<R: gimli::Reader> Functions<R> {
                 if abbrev.tag() == gimli::DW_TAG_subprogram {
                     let mut ranges = RangeAttributes::default();
                     for spec in abbrev.attributes() {
-                        match entries.read_attribute(*spec) {
-                            Ok(ref attr) => {
+                        // Match ref to avoid attribute move.
+                        match &entries.read_attribute(*spec) {
+                            Ok(attr) => {
                                 match attr.name() {
                                     gimli::DW_AT_low_pc => match attr.value() {
                                         gimli::AttributeValue::Addr(val) => {
@@ -132,7 +133,7 @@ impl<R: gimli::Reader> Functions<R> {
                                     _ => {}
                                 };
                             }
-                            Err(e) => return Err(e),
+                            Err(e) => return Err(*e),
                         }
                     }
 
@@ -209,8 +210,9 @@ impl<R: gimli::Reader> Function<R> {
 
         let mut name = None;
         for spec in abbrev.attributes() {
-            match entries.read_attribute(*spec) {
-                Ok(ref attr) => {
+            // Match ref to avoid attribute move.
+            match &entries.read_attribute(*spec) {
+                Ok(attr) => {
                     match attr.name() {
                         gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
                             if let Ok(val) = unit.attr_string(attr.value()) {
@@ -230,7 +232,7 @@ impl<R: gimli::Reader> Function<R> {
                         _ => {}
                     };
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(*e),
             }
         }
 
@@ -375,8 +377,9 @@ impl<R: gimli::Reader> InlinedFunction<R> {
         let mut call_line = 0;
         let mut call_column = 0;
         for spec in abbrev.attributes() {
-            match state.entries.read_attribute(*spec) {
-                Ok(ref attr) => match attr.name() {
+            // Match ref to avoid attribute move.
+            match &state.entries.read_attribute(*spec) {
+                Ok(attr) => match attr.name() {
                     gimli::DW_AT_low_pc => match attr.value() {
                         gimli::AttributeValue::Addr(val) => ranges.low_pc = Some(val),
                         gimli::AttributeValue::DebugAddrIndex(index) => {
@@ -434,7 +437,7 @@ impl<R: gimli::Reader> InlinedFunction<R> {
                     }
                     _ => {}
                 },
-                Err(e) => return Err(e),
+                Err(e) => return Err(*e),
             }
         }
 
@@ -529,8 +532,9 @@ where
     let mut name = None;
     let mut next = None;
     for spec in abbrev.attributes() {
-        match entries.read_attribute(*spec) {
-            Ok(ref attr) => match attr.name() {
+        // Match ref to avoid attribute move.
+        match &entries.read_attribute(*spec) {
+            Ok(attr) => match attr.name() {
                 gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
                     if let Ok(val) = unit.attr_string(attr.value()) {
                         return Ok(Some(val));
@@ -546,7 +550,7 @@ where
                 }
                 _ => {}
             },
-            Err(e) => return Err(e),
+            Err(e) => return Err(*e),
         }
     }
 
