@@ -410,9 +410,21 @@ impl<R: gimli::Reader> ResUnits<R> {
     /// Consequently we return an iterator for all CUs which may contain the
     /// address, and the caller must check if there is actually a function or
     /// location in the CU for that address.
+    ///
+    /// Linkers leave the ranges of removed functions in the debuginfo, starting at 0.
+    /// This is also a valid address, so we can't ignore these ranges. Instead, use them
+    /// after all others.
     pub(crate) fn find(&self, probe: u64) -> impl Iterator<Item = &ResUnit<R>> {
-        self.find_range(probe, probe.saturating_add(1))
-            .map(|(unit, _range)| unit)
+        // `Self::find_range` explains this search.
+        let pos = self.ranges.partition_point(|i| i.range.end <= probe);
+        let ranges = self.ranges[pos..]
+            .iter()
+            .take_while(move |i| i.min_begin <= probe);
+        let at_zero = ranges.clone().filter(|i| i.range.begin == 0);
+        ranges
+            .filter(move |i| i.range.begin != 0 && i.range.begin <= probe)
+            .chain(at_zero)
+            .map(move |i| &self.units[i.unit_id])
     }
 
     /// Finds the CUs covering the range of addresses given.
