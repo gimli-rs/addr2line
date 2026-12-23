@@ -183,7 +183,7 @@ impl<R: gimli::Reader> Context<R> {
     ) -> LookupResult<impl LookupContinuation<Output = Option<gimli::UnitRef<'_, R>>, Buf = R>>
     {
         let mut units_iter = self.units.find(probe);
-        if let Some(unit) = units_iter.next() {
+        if let Some(mut unit) = units_iter.next() {
             return LoopingLookup::new_lookup(
                 unit.find_function_or_location(probe, self),
                 move |r| {
@@ -198,8 +198,9 @@ impl<R: gimli::Reader> Context<R> {
                         }
                         _ => match units_iter.next() {
                             Some(next_unit) => {
+                                unit = next_unit;
                                 return ControlFlow::Continue(
-                                    next_unit.find_function_or_location(probe, self),
+                                    unit.find_function_or_location(probe, self),
                                 );
                             }
                             None => None,
@@ -248,7 +249,7 @@ impl<R: gimli::Reader> Context<R> {
     ) -> LookupResult<impl LookupContinuation<Output = Result<FrameIter<'_, R>, Error>, Buf = R>>
     {
         let mut units_iter = self.units.find(probe);
-        if let Some(unit) = units_iter.next() {
+        if let Some(mut unit) = units_iter.next() {
             LoopingLookup::new_lookup(unit.find_function_or_location(probe, self), move |r| {
                 ControlFlow::Break(match r {
                     Err(e) => Err(e),
@@ -265,8 +266,9 @@ impl<R: gimli::Reader> Context<R> {
                     Ok((None, Some(location))) => Ok(FrameIter::new_location(location)),
                     Ok((None, None)) => match units_iter.next() {
                         Some(next_unit) => {
+                            unit = next_unit;
                             return ControlFlow::Continue(
-                                next_unit.find_function_or_location(probe, self),
+                                unit.find_function_or_location(probe, self),
                             );
                         }
                         None => Ok(FrameIter::new_empty()),
