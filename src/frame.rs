@@ -140,7 +140,7 @@ where
         };
         if let Some(call_file) = func.call_file {
             if let Some(lines) = frames.unit.parse_lines(frames.sections)? {
-                next.file = lines.file(call_file);
+                next.file = lines.file(call_file.into());
             }
         }
         frames.next = Some(next);

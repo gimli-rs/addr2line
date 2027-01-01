@@ -88,7 +88,7 @@ pub(crate) struct InlinedFunctionAddress {
 pub(crate) struct InlinedFunction<R: gimli::Reader> {
     pub(crate) dw_die_offset: gimli::UnitOffset<R::Offset>,
     pub(crate) name: Option<R>,
-    pub(crate) call_file: Option<u64>,
+    pub(crate) call_file: Option<u32>,
     pub(crate) call_line: u32,
     pub(crate) call_column: u32,
 }
@@ -419,7 +419,7 @@ impl<R: gimli::Reader> InlinedFunction<R> {
                         // [1]: http://wiki.dwarfstd.org/index.php?title=DWARF5_Line_Table_File_Numbers
                         if let gimli::AttributeValue::FileIndex(fi) = attr.value() {
                             if fi > 0 || unit.header.version() >= 5 {
-                                call_file = Some(fi);
+                                call_file = u32::try_from(fi).ok();
                             }
                         }
                     }
