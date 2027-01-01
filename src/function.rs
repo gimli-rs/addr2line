@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::convert::TryFrom;
 
 use gimli::ReaderOffset;
 
@@ -35,9 +36,10 @@ pub(crate) struct Functions<R: gimli::Reader> {
 /// is handled by having multiple `FunctionAddress` entries with the same
 /// `function` field.
 pub(crate) struct FunctionAddress {
-    range: gimli::Range,
+    begin: u64,
+    len: u32,
     /// An index into `Functions::functions`.
-    pub(crate) function: usize,
+    pub(crate) index: u32,
 }
 
 pub(crate) struct LazyFunction<R: gimli::Reader> {
@@ -73,19 +75,21 @@ pub(crate) struct Function<R: gimli::Reader> {
     inlined_functions: Box<[InlinedFunction<R>]>,
     /// List of `DW_TAG_inlined_subroutine` address ranges in this function.
     inlined_addresses: Box<[InlinedFunctionAddress]>,
+    /// The index of each change in call depth for `inlined_addresses`.
+    depth_indexes: Box<[u32]>,
 }
 
 pub(crate) struct InlinedFunctionAddress {
-    range: gimli::Range,
-    call_depth: usize,
+    begin: u64,
+    len: u32,
     /// An index into `Function::inlined_functions`.
-    function: usize,
+    index: u32,
 }
 
 pub(crate) struct InlinedFunction<R: gimli::Reader> {
     pub(crate) dw_die_offset: gimli::UnitOffset<R::Offset>,
     pub(crate) name: Option<R>,
-    pub(crate) call_file: Option<u64>,
+    pub(crate) call_file: Option<u32>,
     pub(crate) call_line: u32,
     pub(crate) call_column: u32,
 }
@@ -101,8 +105,9 @@ impl<R: gimli::Reader> Functions<R> {
                 if abbrev.tag() == gimli::DW_TAG_subprogram {
                     let mut ranges = RangeAttributes::default();
                     for spec in abbrev.attributes() {
-                        match entries.read_attribute(*spec) {
-                            Ok(ref attr) => {
+                        // Match ref to avoid attribute move.
+                        match &entries.read_attribute(*spec) {
+                            Ok(attr) => {
                                 match attr.name() {
                                     gimli::DW_AT_low_pc => match attr.value() {
                                         gimli::AttributeValue::Addr(val) => {
@@ -132,15 +137,16 @@ impl<R: gimli::Reader> Functions<R> {
                                     _ => {}
                                 };
                             }
-                            Err(e) => return Err(e),
+                            Err(e) => return Err(*e),
                         }
                     }
 
-                    let function_index = functions.len();
+                    let index = functions.len() as u32;
                     let has_address = ranges.for_each_range(unit, |range| {
                         addresses.push(FunctionAddress {
-                            range,
-                            function: function_index,
+                            begin: range.begin,
+                            len: u32::try_from(range.end - range.begin).unwrap_or(u32::MAX),
+                            index,
                         });
                     })?;
                     if has_address {
@@ -160,7 +166,7 @@ impl<R: gimli::Reader> Functions<R> {
         // It's possible for multiple functions to have the same address range if the
         // compiler can detect and remove functions with identical code.  In that case
         // we'll nondeterministically return one of them.
-        addresses.sort_unstable_by_key(|x| x.range.begin);
+        addresses.sort_unstable_by_key(|x| x.begin);
 
         Ok(Functions {
             functions: functions.into_boxed_slice(),
@@ -171,9 +177,9 @@ impl<R: gimli::Reader> Functions<R> {
     pub(crate) fn find_address(&self, probe: u64) -> Option<usize> {
         self.addresses
             .binary_search_by(|address| {
-                if probe < address.range.begin {
+                if probe < address.begin {
                     Ordering::Greater
-                } else if probe >= address.range.end {
+                } else if probe - address.begin >= u64::from(address.len) {
                     Ordering::Less
                 } else {
                     Ordering::Equal
@@ -209,8 +215,9 @@ impl<R: gimli::Reader> Function<R> {
 
         let mut name = None;
         for spec in abbrev.attributes() {
-            match entries.read_attribute(*spec) {
-                Ok(ref attr) => {
+            // Match ref to avoid attribute move.
+            match &entries.read_attribute(*spec) {
+                Ok(attr) => {
                     match attr.name() {
                         gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
                             if let Ok(val) = unit.attr_string(attr.value()) {
@@ -230,7 +237,7 @@ impl<R: gimli::Reader> Function<R> {
                         _ => {}
                     };
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(*e),
             }
         }
 
@@ -244,35 +251,32 @@ impl<R: gimli::Reader> Function<R> {
         };
         Function::parse_children(&mut state, depth)?;
 
-        // Sort ranges in "breadth-first traversal order", i.e. first by call_depth
-        // and then by range.begin. This allows finding the range containing an
-        // address at a certain depth using binary search.
-        // Note: Using DFS order, i.e. ordering by range.begin first and then by
-        // call_depth, would not work! Consider the two examples
-        // "[0..10 at depth 0], [0..2 at depth 1], [6..8 at depth 1]"  and
-        // "[0..5 at depth 0], [0..2 at depth 1], [5..10 at depth 0], [6..8 at depth 1]".
-        // In this example, if you want to look up address 7 at depth 0, and you
-        // encounter [0..2 at depth 1], are you before or after the target range?
-        // You don't know.
-        state.addresses.sort_unstable_by(|r1, r2| {
-            if r1.call_depth < r2.call_depth {
-                Ordering::Less
-            } else if r1.call_depth > r2.call_depth {
-                Ordering::Greater
-            } else if r1.range.begin < r2.range.begin {
-                Ordering::Less
-            } else if r1.range.begin > r2.range.begin {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
+        // Sort ranges first by `depth` and then by `begin`, and then record the end of each
+        // depth band. We later binary search within one depth band at a time.
+        state
+            .addresses
+            .sort_unstable_by_key(|(depth, address)| (*depth, address.begin));
+
+        let mut inlined_addresses = Vec::new();
+        let mut depth_indexes = Vec::new();
+        if let Some((max_depth, _)) = state.addresses.last() {
+            depth_indexes.reserve_exact(*max_depth + 1);
+            inlined_addresses.reserve_exact(state.addresses.len());
+            for (depth, address) in state.addresses {
+                while depth_indexes.len() < depth {
+                    depth_indexes.push(inlined_addresses.len() as u32);
+                }
+                inlined_addresses.push(address);
             }
-        });
+            depth_indexes.push(inlined_addresses.len() as u32);
+        }
 
         Ok(Function {
             dw_die_offset,
             name,
             inlined_functions: state.functions.into_boxed_slice(),
-            inlined_addresses: state.addresses.into_boxed_slice(),
+            inlined_addresses: inlined_addresses.into_boxed_slice(),
+            depth_indexes: depth_indexes.into_boxed_slice(),
         })
     }
 
@@ -329,30 +333,23 @@ impl<R: gimli::Reader> Function<R> {
     ) -> maybe_small::Vec<&InlinedFunction<R>> {
         // `inlined_functions` is ordered from outside to inside.
         let mut inlined_functions = maybe_small::Vec::new();
-        let mut inlined_addresses = &self.inlined_addresses[..];
-        loop {
-            let current_depth = inlined_functions.len();
-            // Look up (probe, current_depth) in inline_ranges.
-            // `inlined_addresses` is sorted in "breadth-first traversal order", i.e.
-            // by `call_depth` first, and then by `range.begin`. See the comment at
-            // the sort call for more information about why.
-            let search = inlined_addresses.binary_search_by(|range| {
-                if range.call_depth > current_depth {
+        let mut start = 0;
+        for end in &self.depth_indexes {
+            let end = *end as usize;
+            let inlined_addresses = &self.inlined_addresses[start..end];
+            start = end;
+            let search = inlined_addresses.binary_search_by(|address| {
+                if probe < address.begin {
                     Ordering::Greater
-                } else if range.call_depth < current_depth {
-                    Ordering::Less
-                } else if range.range.begin > probe {
-                    Ordering::Greater
-                } else if range.range.end <= probe {
+                } else if probe - address.begin >= u64::from(address.len) {
                     Ordering::Less
                 } else {
                     Ordering::Equal
                 }
             });
             if let Ok(index) = search {
-                let function_index = inlined_addresses[index].function;
+                let function_index = inlined_addresses[index].index as usize;
                 inlined_functions.push(&self.inlined_functions[function_index]);
-                inlined_addresses = &inlined_addresses[index + 1..];
             } else {
                 break;
             }
@@ -375,8 +372,9 @@ impl<R: gimli::Reader> InlinedFunction<R> {
         let mut call_line = 0;
         let mut call_column = 0;
         for spec in abbrev.attributes() {
-            match state.entries.read_attribute(*spec) {
-                Ok(ref attr) => match attr.name() {
+            // Match ref to avoid attribute move.
+            match &state.entries.read_attribute(*spec) {
+                Ok(attr) => match attr.name() {
                     gimli::DW_AT_low_pc => match attr.value() {
                         gimli::AttributeValue::Addr(val) => ranges.low_pc = Some(val),
                         gimli::AttributeValue::DebugAddrIndex(index) => {
@@ -422,7 +420,7 @@ impl<R: gimli::Reader> InlinedFunction<R> {
                         // [1]: http://wiki.dwarfstd.org/index.php?title=DWARF5_Line_Table_File_Numbers
                         if let gimli::AttributeValue::FileIndex(fi) = attr.value() {
                             if fi > 0 || unit.header.version() >= 5 {
-                                call_file = Some(fi);
+                                call_file = u32::try_from(fi).ok();
                             }
                         }
                     }
@@ -434,11 +432,11 @@ impl<R: gimli::Reader> InlinedFunction<R> {
                     }
                     _ => {}
                 },
-                Err(e) => return Err(e),
+                Err(e) => return Err(*e),
             }
         }
 
-        let function_index = state.functions.len();
+        let index = state.functions.len() as u32;
         state.functions.push(InlinedFunction {
             dw_die_offset,
             name,
@@ -448,11 +446,14 @@ impl<R: gimli::Reader> InlinedFunction<R> {
         });
 
         ranges.for_each_range(unit, |range| {
-            state.addresses.push(InlinedFunctionAddress {
-                range,
+            state.addresses.push((
                 call_depth,
-                function: function_index,
-            });
+                InlinedFunctionAddress {
+                    begin: range.begin,
+                    len: u32::try_from(range.end - range.begin).unwrap_or(u32::MAX),
+                    index,
+                },
+            ));
         })?;
 
         Ok(())
@@ -463,7 +464,7 @@ struct InlinedState<'a, R: gimli::Reader> {
     // Mutable fields.
     entries: gimli::EntriesRaw<'a, R>,
     functions: Vec<InlinedFunction<R>>,
-    addresses: Vec<InlinedFunctionAddress>,
+    addresses: Vec<(usize, InlinedFunctionAddress)>,
 
     // Constant fields.
     file: DebugFile,
@@ -529,8 +530,9 @@ where
     let mut name = None;
     let mut next = None;
     for spec in abbrev.attributes() {
-        match entries.read_attribute(*spec) {
-            Ok(ref attr) => match attr.name() {
+        // Match ref to avoid attribute move.
+        match &entries.read_attribute(*spec) {
+            Ok(attr) => match attr.name() {
                 gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
                     if let Ok(val) = unit.attr_string(attr.value()) {
                         return Ok(Some(val));
@@ -546,7 +548,7 @@ where
                 }
                 _ => {}
             },
-            Err(e) => return Err(e),
+            Err(e) => return Err(*e),
         }
     }
 
