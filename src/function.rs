@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::convert::TryFrom;
 
 use gimli::ReaderOffset;
 
@@ -35,9 +36,10 @@ pub(crate) struct Functions<R: gimli::Reader> {
 /// is handled by having multiple `FunctionAddress` entries with the same
 /// `function` field.
 pub(crate) struct FunctionAddress {
-    range: gimli::Range,
+    begin: u64,
+    len: u32,
     /// An index into `Functions::functions`.
-    pub(crate) function: usize,
+    pub(crate) index: u32,
 }
 
 pub(crate) struct LazyFunction<R: gimli::Reader> {
@@ -76,10 +78,11 @@ pub(crate) struct Function<R: gimli::Reader> {
 }
 
 pub(crate) struct InlinedFunctionAddress {
-    range: gimli::Range,
-    call_depth: usize,
+    begin: u64,
+    len: u32,
     /// An index into `Function::inlined_functions`.
-    function: usize,
+    index: u32,
+    call_depth: usize,
 }
 
 pub(crate) struct InlinedFunction<R: gimli::Reader> {
@@ -137,11 +140,12 @@ impl<R: gimli::Reader> Functions<R> {
                         }
                     }
 
-                    let function_index = functions.len();
+                    let index = functions.len() as u32;
                     let has_address = ranges.for_each_range(unit, |range| {
                         addresses.push(FunctionAddress {
-                            range,
-                            function: function_index,
+                            begin: range.begin,
+                            len: u32::try_from(range.end - range.begin).unwrap_or(u32::MAX),
+                            index,
                         });
                     })?;
                     if has_address {
@@ -161,7 +165,7 @@ impl<R: gimli::Reader> Functions<R> {
         // It's possible for multiple functions to have the same address range if the
         // compiler can detect and remove functions with identical code.  In that case
         // we'll nondeterministically return one of them.
-        addresses.sort_unstable_by_key(|x| x.range.begin);
+        addresses.sort_unstable_by_key(|x| x.begin);
 
         Ok(Functions {
             functions: functions.into_boxed_slice(),
@@ -172,9 +176,9 @@ impl<R: gimli::Reader> Functions<R> {
     pub(crate) fn find_address(&self, probe: u64) -> Option<usize> {
         self.addresses
             .binary_search_by(|address| {
-                if probe < address.range.begin {
+                if probe < address.begin {
                     Ordering::Greater
-                } else if probe >= address.range.end {
+                } else if probe - address.begin >= u64::from(address.len) {
                     Ordering::Less
                 } else {
                     Ordering::Equal
@@ -256,19 +260,9 @@ impl<R: gimli::Reader> Function<R> {
         // In this example, if you want to look up address 7 at depth 0, and you
         // encounter [0..2 at depth 1], are you before or after the target range?
         // You don't know.
-        state.addresses.sort_unstable_by(|r1, r2| {
-            if r1.call_depth < r2.call_depth {
-                Ordering::Less
-            } else if r1.call_depth > r2.call_depth {
-                Ordering::Greater
-            } else if r1.range.begin < r2.range.begin {
-                Ordering::Less
-            } else if r1.range.begin > r2.range.begin {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        });
+        state
+            .addresses
+            .sort_unstable_by_key(|r| (r.call_depth, r.begin));
 
         Ok(Function {
             dw_die_offset,
@@ -343,16 +337,16 @@ impl<R: gimli::Reader> Function<R> {
                     Ordering::Greater
                 } else if range.call_depth < current_depth {
                     Ordering::Less
-                } else if range.range.begin > probe {
+                } else if range.begin > probe {
                     Ordering::Greater
-                } else if range.range.end <= probe {
+                } else if u64::from(range.len) <= probe - range.begin {
                     Ordering::Less
                 } else {
                     Ordering::Equal
                 }
             });
             if let Ok(index) = search {
-                let function_index = inlined_addresses[index].function;
+                let function_index = inlined_addresses[index].index as usize;
                 inlined_functions.push(&self.inlined_functions[function_index]);
                 inlined_addresses = &inlined_addresses[index + 1..];
             } else {
@@ -441,7 +435,7 @@ impl<R: gimli::Reader> InlinedFunction<R> {
             }
         }
 
-        let function_index = state.functions.len();
+        let index = state.functions.len() as u32;
         state.functions.push(InlinedFunction {
             dw_die_offset,
             name,
@@ -452,9 +446,10 @@ impl<R: gimli::Reader> InlinedFunction<R> {
 
         ranges.for_each_range(unit, |range| {
             state.addresses.push(InlinedFunctionAddress {
-                range,
+                begin: range.begin,
+                len: u32::try_from(range.end - range.begin).unwrap_or(u32::MAX),
+                index,
                 call_depth,
-                function: function_index,
             });
         })?;
 

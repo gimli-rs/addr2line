@@ -185,7 +185,7 @@ impl<R: gimli::Reader> ResUnit<R> {
             let functions = self.functions.borrow(unit)?;
             let function = match functions.find_address(probe) {
                 Some(address) => {
-                    let function_index = functions.addresses[address].function;
+                    let function_index = functions.addresses[address].index as usize;
                     let function = &functions.functions[function_index];
                     Some(function.borrow(file, unit, ctx)?)
                 }
